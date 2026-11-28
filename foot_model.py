@@ -6,6 +6,7 @@ from typing import Optional
 import copy
 
 import grd_io
+from alignment import transform_point  # alignment は foot_model に依存しないので循環しない
 
 
 @dataclass
@@ -206,16 +207,7 @@ class FootModel:
     # ──────────────────────────────────────────
     def preview_position_adjust(self, foot: str, dx_cm: float, dy_cm: float, angle_deg: float = 0.0) -> dict:
         """モデルを変更せずに、適用した場合の失われるセル数だけを試算する"""
-        sl = grd_io.LEFT_ROWS if foot == "left" else grd_io.RIGHT_ROWS
-        before_cells = int((self._grd.grid[sl] < 0).sum())
-        params = {"foot": foot, "dx_cm": dx_cm, "dy_cm": dy_cm, "angle_deg": angle_deg}
-        test_grid = _apply_operation(self._grd.grid.copy(), "position_adjust", params)
-        after_cells = int((test_grid[sl] < 0).sum())
-        return {
-            "before_cells": before_cells,
-            "after_cells": after_cells,
-            "lost_cells": max(0, before_cells - after_cells),
-        }
+        return {"lost_cells": _cells_out_of_frame(self.pre_position_block(foot), dx_cm, dy_cm, angle_deg)}
 
     def current_position_adjust(self, foot: str) -> tuple[float, float, float]:
         """その足の位置調整レイヤーの値 (左右cm, 前後cm, 角度°) を返す。無ければすべて0。
@@ -229,10 +221,26 @@ class FootModel:
         p = layer.params
         return (float(p.get("dx_cm", 0.0)), float(p.get("dy_cm", 0.0)), float(p.get("angle_deg", 0.0)))
 
-    def apply_position_adjust(self, foot: str, dx_cm: float, dy_cm: float, angle_deg: float = 0.0) -> dict:
+    def pre_position_block(self, foot: str) -> np.ndarray:
+        """その足の位置調整を入れる直前の状態（32×16）。自動位置調整の推定に使う。
+        位置調整レイヤーがあれば、それより前の有効なレイヤーだけを畳み込む（位置調整は絶対値なので、
+        調整後のグリッドで推定すると2回目の推定がずれる）。無ければ、新しい位置調整は末尾に積まれるので今の状態。"""
         sl = grd_io.LEFT_ROWS if foot == "left" else grd_io.RIGHT_ROWS
-        before_cells = int((self._grd.grid[sl] < 0).sum())
+        idx = next(
+            (i for i, l in enumerate(self._layers)
+             if l.operation == "position_adjust" and l.params["foot"] == foot),
+            None,
+        )
+        if idx is None:
+            return self._grd.grid[sl].copy()
+        grid = self._base_grid.copy()
+        for layer in self._layers[:idx]:
+            if layer.enabled:
+                grid = _apply_operation(grid, layer.operation, layer.params, base_grid=self._base_grid)
+        return grid[sl].copy()
 
+    def apply_position_adjust(self, foot: str, dx_cm: float, dy_cm: float, angle_deg: float = 0.0) -> dict:
+        lost_cells = _cells_out_of_frame(self.pre_position_block(foot), dx_cm, dy_cm, angle_deg)
         foot_label = "左足" if foot == "left" else "右足"
 
         # 同じ足に対する position_adjust レイヤーが既にある場合は追加ではなく置き換える。
@@ -259,13 +267,7 @@ class FootModel:
             self._recompute()
         else:
             self._add_layer(new_layer)
-
-        after_cells = int((self._grd.grid[sl] < 0).sum())
-        return {
-            "before_cells": before_cells,
-            "after_cells": after_cells,
-            "lost_cells": max(0, before_cells - after_cells),
-        }
+        return {"lost_cells": lost_cells}
 
     # ──────────────────────────────────────────
     # 内側縦アーチ調整
@@ -371,6 +373,20 @@ class FootModel:
 # ──────────────────────────────────────────────
 # レイヤー適用エンジン
 # ──────────────────────────────────────────────
+def _cells_out_of_frame(block: np.ndarray, dx_cm: float, dy_cm: float, angle_deg: float) -> int:
+    """位置調整で枠の外に出てしまう計測セルの数。位置調整前のブロックの各接触セルの中心が、
+    移動後に枠（各辺から半セル外側まで）の外へ出るかで数える。1cm未満の移動では補間でセル数が
+    増減するため、移動前後のセル数の差では判定できない。"""
+    rows, cols = np.where(block < 0)
+    n_rows, n_cols = block.shape
+    lost = 0
+    for r, c in zip(rows, cols):
+        nr, nc = transform_point((float(r), float(c)), dx_cm, dy_cm, angle_deg, block.shape)
+        if not (-0.5 <= nr <= n_rows - 0.5 and -0.5 <= nc <= n_cols - 0.5):
+            lost += 1
+    return lost
+
+
 def _apply_operation(grid: np.ndarray, operation: str, params: dict, base_grid: np.ndarray | None = None) -> np.ndarray:
     result = grid.copy()
 

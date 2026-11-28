@@ -80,6 +80,7 @@ class HeatmapWidget(QWidget):
         self._mirror_mask: np.ndarray | None = None
         self._reference_mask: np.ndarray | None = None
         self._angle_guide: tuple | None = None
+        self._alignment_marker: tuple | None = None
         self._diff_grid: np.ndarray | None = None
         self._cell_px: int = DEFAULT_CELL_PX
 
@@ -138,6 +139,12 @@ class HeatmapWidget(QWidget):
 
     def set_angle_guide(self, line: tuple | None):
         self._angle_guide = line  # ((row1, col1), (row2, col2)) のグリッド座標、Noneで非表示
+        self.update()
+
+    def set_alignment_marker(self, points: tuple | None):
+        """自動推定した踵中央・前足中央。((heel_row, heel_col), (fore_row, fore_col)) のセル中心基準の
+        連続座標（小数可）で、表示中のグリッド上の位置。Noneで非表示。"""
+        self._alignment_marker = points
         self.update()
 
     # ─── 座標変換 ───
@@ -295,6 +302,21 @@ class HeatmapWidget(QWidget):
         font.setBold(False)
         p.setFont(font)
         p.drawText(x_mid - 12, MARGIN_TOP - 3, "中央")
+
+        # 自動推定した踵中央●・前足中央を結ぶ線（白線に黒の縁取りで、どの色の上でも見えるようにする）
+        if self._alignment_marker is not None:
+            pts = [(MARGIN_LEFT + (c + 0.5) * cp, MARGIN_TOP + (r + 0.5) * cp)
+                   for r, c in self._alignment_marker]
+            (hx, hy), (fx, fy) = pts
+            for color, width in ((QColor(0, 0, 0), 5), (QColor(255, 255, 255), 2)):
+                p.setPen(QPen(color, width))
+                p.drawLine(int(hx), int(hy), int(fx), int(fy))
+            p.setPen(QPen(QColor(0, 0, 0), 2))
+            p.setBrush(QColor(255, 255, 255))
+            radius = max(3, cp // 4)
+            for x, y in pts:
+                p.drawEllipse(int(x - radius), int(y - radius), radius * 2, radius * 2)
+            p.setBrush(Qt.BrushStyle.NoBrush)
 
         # 選択領域外周ボーダー（隣接セルが未選択の辺にのみ描画）
         if self._sel_mask.any():

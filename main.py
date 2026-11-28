@@ -20,6 +20,7 @@ from platformdirs import user_config_dir
 
 import grd_io
 from foot_model import FootModel, ArchParams, SmoothParams, LayerRecord, preview_arch_max
+from alignment import AlignmentEstimate, estimate_alignment, transform_point
 from heatmap_widget import MARGIN_LEFT, MARGIN_TOP, HeatmapWidget, cell_px_for
 from toast_widget import ToastWidget
 from changelog import CHANGELOG_ENTRIES, ChangelogDialog
@@ -195,6 +196,25 @@ def _build_archive_filename(
 def _reset_marks_dirty(had_layers: bool) -> bool:
     """リセット実行前にレイヤーが存在した場合のみ「未保存の変更あり」とする。"""
     return had_layers
+
+
+def _format_alignment_result(estimates: dict[str, AlignmentEstimate]) -> str:
+    """自動推定の結果を「左足: 右へ0.5cm／右足: ずれなし」の形で返す。"""
+    parts = []
+    for foot, label in (("left", "左足"), ("right", "右足")):
+        est = estimates.get(foot)
+        if est is None:
+            continue
+        if not est.ok:
+            parts.append(f"{label}: 推定できません（{est.reason}）")
+            continue
+        moves = []
+        if est.dx_cm:
+            moves.append(f"{'右' if est.dx_cm > 0 else '左'}へ{abs(est.dx_cm):g}cm")
+        if est.angle_deg:
+            moves.append(f"角度{est.angle_deg:+g}°")
+        parts.append(f"{label}: {'・'.join(moves) if moves else 'ずれなし'}")
+    return "推定: " + "／".join(parts) if parts else ""
 
 
 def _compute_angle_guide_line(angle_deg: float) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -453,6 +473,8 @@ class MainWindow(QMainWindow):
         self._pt_dirty = False
         self._smooth_select_mode = False
         self._dirty = False
+        # 自動位置調整の推定結果（足ごと）。「自動推定」を押すまでは空。ファイルを開き直すと消える
+        self._align_estimates: dict[str, AlignmentEstimate] = {}
 
         self._3d_dialog = None
         self._3d_canvas = None
@@ -631,15 +653,25 @@ class MainWindow(QMainWindow):
         lbl_pos.setWordWrap(True)
         pos_layout.addWidget(lbl_pos)
 
-        # よく使う「左右に1cm」はボタン1回で適用する（押すたびに1cmずつ動く）
-        nudge_row = QHBoxLayout()
-        btn_nudge_left = QPushButton("← 左へ1cm")
-        btn_nudge_left.clicked.connect(lambda: self._nudge_position(-1.0))
-        btn_nudge_right = QPushButton("右へ1cm →")
-        btn_nudge_right.clicked.connect(lambda: self._nudge_position(+1.0))
-        nudge_row.addWidget(btn_nudge_left)
-        nudge_row.addWidget(btn_nudge_right)
-        pos_layout.addLayout(nudge_row)
+        # 自動推定: 両足の踵中央・前足中央を推定し、提案値を入力欄に入れる（適用はしない）
+        btn_auto_align = QPushButton("自動推定（両足）")
+        btn_auto_align.clicked.connect(self._run_auto_alignment)
+        pos_layout.addWidget(btn_auto_align)
+        self._align_result_label = QLabel("")
+        self._align_result_label.setWordWrap(True)
+        self._align_result_label.setStyleSheet("font-size: 10px;")
+        pos_layout.addWidget(self._align_result_label)
+
+        # よく使う「左右に1cm／0.5cm」はボタン1回で適用する（押すたびにその量ずつ動く）
+        for step in (1.0, 0.5):
+            nudge_row = QHBoxLayout()
+            btn_nudge_left = QPushButton(f"← 左へ{step:g}cm")
+            btn_nudge_left.clicked.connect(lambda _=False, s=step: self._nudge_position(-s))
+            btn_nudge_right = QPushButton(f"右へ{step:g}cm →")
+            btn_nudge_right.clicked.connect(lambda _=False, s=step: self._nudge_position(+s))
+            nudge_row.addWidget(btn_nudge_left)
+            nudge_row.addWidget(btn_nudge_right)
+            pos_layout.addLayout(nudge_row)
         self._pos_current_label = QLabel("")
         pos_layout.addWidget(self._pos_current_label)
 
@@ -980,6 +1012,8 @@ class MainWindow(QMainWindow):
             # 置き換わるため、再読込ではなくこのキャッシュを常に「元データ」として使う。
             self._original_bytes = Path(path).read_bytes()
             self._original_filename = Path(path).name
+            self._align_estimates = {}
+            self._align_result_label.setText("")
             self._ensure_mini_3d()
             self._refresh_heatmaps()
             self._sync_position_inputs()
@@ -1321,6 +1355,47 @@ class MainWindow(QMainWindow):
 
         hm.set_angle_guide(_compute_angle_guide_line(self._pos_angle.value()))
 
+    # ─── 自動位置調整 ───
+    def _run_auto_alignment(self) -> None:
+        if not self._model:
+            QMessageBox.information(self, "情報", "先にGRDファイルを開いてください")
+            return
+        self._recompute_alignment()
+        self._fill_inputs_from_estimate()
+        foot_label = "左足" if self._target_foot() == "left" else "右足"
+        self._update_status(f"自動推定: {foot_label}の提案値を入力欄に入れました。確認して「適用」を押してください")
+
+    def _recompute_alignment(self) -> None:
+        """両足を推定し直し、結果表示とマーカーを更新する（位置調整より前の状態で推定するので、
+        位置調整を適用した後に呼んでも同じ提案値になる）。"""
+        self._align_estimates = {
+            foot: estimate_alignment(self._model.pre_position_block(foot)) for foot in ("left", "right")
+        }
+        self._align_result_label.setText(_format_alignment_result(self._align_estimates))
+        self._update_alignment_markers()
+
+    def _fill_inputs_from_estimate(self) -> None:
+        """対象足の推定値を左右・角度の入力欄に入れる（前後はそのまま）。推定できなかった足は触らない。"""
+        est = self._align_estimates.get(self._target_foot())
+        if est is None or not est.ok:
+            return
+        self._pos_dx.setValue(est.dx_cm)
+        self._pos_angle_check.setChecked(est.angle_deg != 0.0)
+        self._pos_angle.setValue(est.angle_deg)
+        self._update_position_angle_guide()
+
+    def _update_alignment_markers(self) -> None:
+        """推定した踵中央・前足中央を、今の位置調整を反映した位置にマーカー表示する（前処理タブのみ）。"""
+        for foot, hm in (("left", self._hm_left), ("right", self._hm_right)):
+            est = self._align_estimates.get(foot)
+            if self._tabs.currentIndex() != 0 or not self._model or est is None or est.heel_rc is None:
+                hm.set_alignment_marker(None)
+                continue
+            dx, dy, angle = self._model.current_position_adjust(foot)
+            hm.set_alignment_marker(tuple(
+                transform_point(p, dx, dy, angle) for p in (est.heel_rc, est.fore_rc)
+            ))
+
     def _on_tab_changed(self, index: int):
         if index != 1:
             self._arch_preview_label.setText("")
@@ -1333,6 +1408,7 @@ class MainWindow(QMainWindow):
             self._update_position_angle_guide()
         if index == 1:
             self._update_arch_preview_label()
+        self._update_alignment_markers()
         self._refresh_mini_3d()
 
     # ──────────────────────────────────────────
@@ -1359,6 +1435,8 @@ class MainWindow(QMainWindow):
         self._hm_right.set_mirror_mask(None)
         self._apply_select_modes()
         self._sync_position_inputs()
+        # 推定済みなら、切り替えた足の提案値で入力欄を上書きする（同期の後に行う）
+        self._fill_inputs_from_estimate()
         self._update_position_angle_guide()
         self._on_arch_inputs_changed()
 
@@ -1791,6 +1869,9 @@ class MainWindow(QMainWindow):
         self._refresh_mini_3d()
         self._update_diff_overlay()
         self._update_position_label()
+        # 推定済みなら、編集内容（消去・ノイズ除去など）に合わせて推定し直し、マーカーを追従させる
+        if self._align_estimates:
+            self._recompute_alignment()
 
     def _refresh_layer_list(self):
         self._hm_left.set_reference_mask(None)

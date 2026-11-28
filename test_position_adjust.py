@@ -109,6 +109,22 @@ def test_lost_cells_counts_data_pushed_out_of_grid():
     assert stats["lost_cells"] == 1
 
 
+def test_half_cm_steps_do_not_report_lost_cells():
+    """0.5cm刻みの移動では補間でセル数が増減するが、枠外に出たデータは無いので0と判定する"""
+    model = _make_model(right_point=((10, 5), -8.0))
+    model.apply_position_adjust("right", dx_cm=0.5, dy_cm=0.0)
+    assert model.preview_position_adjust("right", dx_cm=1.0, dy_cm=0.0)["lost_cells"] == 0
+    assert model.apply_position_adjust("right", dx_cm=1.0, dy_cm=0.0)["lost_cells"] == 0
+
+
+def test_preview_is_measured_from_before_existing_adjustment():
+    """既に右へ2cm動かした状態で「右へ1cm（絶対値）」を試算しても、元データ基準なので枠外には出ない"""
+    model = _make_model(right_point=((10, 13), -8.0))
+    model.apply_position_adjust("right", dx_cm=2.0, dy_cm=0.0)
+    assert model.preview_position_adjust("right", dx_cm=1.0, dy_cm=0.0)["lost_cells"] == 0
+    assert model.preview_position_adjust("right", dx_cm=3.0, dy_cm=0.0)["lost_cells"] == 1
+
+
 # ─────────────────────── プレビュー（非破壊） ───────────────────────
 
 def test_preview_does_not_mutate_model():
