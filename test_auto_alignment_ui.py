@@ -24,6 +24,17 @@ def _model(right_offset: float, left_offset: float) -> FootModel:
     return FootModel(grd_io.GrdData(grid=grid, patient=grd_io.PatientInfo(), raw_meta_lines=[]))
 
 
+@pytest.fixture(autouse=True)
+def no_modal_dialogs(monkeypatch):
+    """想定外の確認ダイアログが出たら、画面が止まって待ち続けるのではなくテストを失敗させる"""
+    from PyQt6.QtWidgets import QMessageBox
+
+    def fail(*args, **kwargs):
+        raise AssertionError(f"想定外のダイアログ: {args[2] if len(args) > 2 else args}")
+    for name in ("question", "information", "warning", "critical"):
+        monkeypatch.setattr(QMessageBox, name, fail)
+
+
 @pytest.fixture
 def win(qapp):
     from main import MainWindow
@@ -77,6 +88,51 @@ def test_markers_hidden_on_other_tabs(win):
     assert win._hm_right._alignment_marker is None
     win._tabs.setCurrentIndex(0)
     assert win._hm_right._alignment_marker is not None
+
+
+def test_apply_both_is_checked_by_default(win):
+    assert win._pos_apply_both.isChecked()
+
+
+def test_apply_both_applies_each_foots_own_estimate(win):
+    win._set_target_foot("right")
+    win._run_auto_alignment()
+    win._apply_position_adjust()
+    assert win._model.current_position_adjust("right")[0] == pytest.approx(1.0, abs=0.15)
+    assert win._model.current_position_adjust("left")[0] == pytest.approx(-0.5, abs=0.15)
+
+
+def test_apply_both_uses_edited_value_for_target_foot(win):
+    win._set_target_foot("right")
+    win._run_auto_alignment()
+    win._pos_dx.setValue(0.8)   # 対象足は手で微調整した値
+    win._apply_position_adjust()
+    assert win._model.current_position_adjust("right")[0] == pytest.approx(0.8)
+    assert win._model.current_position_adjust("left")[0] == pytest.approx(-0.5, abs=0.15)
+
+
+def test_apply_both_unchecked_applies_target_only(win):
+    win._set_target_foot("right")
+    win._run_auto_alignment()
+    win._pos_apply_both.setChecked(False)
+    win._apply_position_adjust()
+    assert win._model.current_position_adjust("left") == (0.0, 0.0, 0.0)
+
+
+def test_apply_both_without_estimate_applies_target_only(win):
+    win._set_target_foot("right")
+    win._pos_dx.setValue(1.0)
+    win._apply_position_adjust()
+    assert win._model.current_position_adjust("right")[0] == pytest.approx(1.0)
+    assert win._model.current_position_adjust("left") == (0.0, 0.0, 0.0)
+
+
+def test_apply_both_keeps_other_foots_forward_backward(win):
+    win._model.apply_position_adjust("left", 0.0, -1.0, 0.0)   # つま先側へ1cm（踵が枠外に出ない向き）
+    win._set_target_foot("right")
+    win._run_auto_alignment()
+    win._apply_position_adjust()
+    assert win._model.current_position_adjust("left")[1] == pytest.approx(-1.0)
 
 
 def test_half_cm_nudge(win):

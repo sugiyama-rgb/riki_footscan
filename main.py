@@ -714,6 +714,10 @@ class MainWindow(QMainWindow):
         self._pos_angle.valueChanged.connect(self._update_position_angle_guide)
         self._pos_angle_check.toggled.connect(self._update_position_angle_guide)
 
+        self._pos_apply_both = QCheckBox("左右両方に適用（もう片方の足は自動推定の値）")
+        self._pos_apply_both.setChecked(True)
+        pos_layout.addWidget(self._pos_apply_both)
+
         btn_apply_pos = QPushButton("適用")
         btn_apply_pos.clicked.connect(self._apply_position_adjust)
         pos_layout.addWidget(btn_apply_pos)
@@ -1263,10 +1267,25 @@ class MainWindow(QMainWindow):
         dx = self._pos_dx.value()
         dy = self._pos_dy.value()
         angle = self._pos_angle.value() if self._pos_angle_check.isChecked() else 0.0
+        other = "right" if foot == "left" else "left"
+        # もう片方の足は、入力欄の値ではなく、その足自身の自動推定の値を使う（左右でずれ方が違うため）
+        other_est = self._align_estimates.get(other) if self._pos_apply_both.isChecked() else None
+        if other_est is not None and other_est.ok:
+            _, other_dy, _ = self._model.current_position_adjust(other)
+            other_target = (other_est.dx_cm, other_dy, other_est.angle_deg)
+            if other_target != self._model.current_position_adjust(other):
+                if not self._apply_position(other, *other_target):
+                    return
         if dx == 0.0 and dy == 0.0 and angle == 0.0:
-            self._update_status("位置調整: 変更がないため適用しませんでした")
+            if other_est is None or not other_est.ok:
+                self._update_status("位置調整: 変更がないため適用しませんでした")
             return
         self._apply_position(foot, dx, dy, angle)
+        if other_est is not None and other_est.ok:
+            self._update_status("位置調整を適用しました（左右両方）")
+        elif self._pos_apply_both.isChecked():
+            other_label = "左足" if other == "left" else "右足"
+            self._update_status(f"位置調整を適用しました（{other_label}は自動推定していないため対象外）")
 
     def _nudge_position(self, step_cm: float) -> None:
         """「左へ1cm／右へ1cm」ボタン。今の左右のずれに step_cm を足して適用する（前後・角度は保つ）。"""
